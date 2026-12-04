@@ -278,7 +278,7 @@ export default function InvoicesClient({archiveMode=false,isOwner=false}){
  }
  async function transferDraftToTripletex(){
   if(busy||!form||form.tripletex_order_id||!isOwner)return;
-  if(!form.tripletex_order_started_at&&!window.confirm("Overføre kladden til Tripletex? Du fakturerer og sender EHF fra Tripletex etterpå."))return;
+  if(!form.tripletex_order_started_at&&!window.confirm("Overføre kladden til Tripletex? Kunden blir opprettet der hvis den mangler. Du fakturerer og sender EHF fra Tripletex etterpå."))return;
   setBusy(true);setError("");setSaved("");
   try{
    const updatedAt=form.tripletex_order_started_at?form.updated_at:(await persist(form)).updatedAt;

@@ -7,7 +7,9 @@ import {TripletexApiError,tripletexOpenSession,tripletexRead,tripletexCreateDraf
 import {prepareTripletexDraftOrder} from "../../../../../../lib/tripletexInvoiceMapping";
 import {osloDateKey} from "../../../../../../lib/osloTime";
 
-export const maxDuration=60;
+import {getSource,getLink,transferTripletexCustomer} from "../../../../../../lib/tripletexCustomerTransfer";
+
+export const maxDuration=90;
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const reply=(body,status=200)=>NextResponse.json(body,{status,headers:{"Cache-Control":"private, no-store"}});
 const fail=(error,status=409)=>reply({error},status);
@@ -44,14 +46,12 @@ export async function POST(req){
   const connection=await storedTripletexConnection(s);
   if(connection?.environment!=="production")
    return fail("Koble til Tripletex-produksjonskontoen først.");
-  const {data:link,error:linkError}=await s.from("tripletex_customer_links")
-   .select("tripletex_customer_id,status").eq("source_type","contact")
-   .eq("source_id",invoice.customer.contactId).eq("environment",connection.environment).maybeSingle();
-  if(linkError)throw linkError;
-  if(link?.status!=="linked")return fail("Kunden må først kobles til Tripletex via kundesynk.");
-
+  const customer=await getSource(s,"contact",invoice.customer.contactId);
+  if(!customer)return fail("Kundekortet finnes ikke lenger. Velg kunden på nytt.");
+  const link=await getLink(s,customer,connection.environment);
   const session=await tripletexOpenSession(unprotectTripletexToken(connection),connection.environment);
   if(checking){
+   if(link?.status!=="linked")return fail("Kundekoblingen må kontrolleres før ordren kan finnes i Tripletex.");
    const firstDay=osloDateKey(new Date(invoice.tripletex_order_started_at));
    const nextDay=new Date(firstDay+"T12:00:00Z");
    nextDay.setUTCDate(nextDay.getUTCDate()+1);
@@ -73,8 +73,10 @@ export async function POST(req){
   }
   const vat=await tripletexRead("/ledger/vatType?count=500&typeOfVat=OUTGOING",session,connection.environment);
   if(!Array.isArray(vat.values)||vat.values.length>=500)return fail("MVA-listen fra Tripletex kunne ikke kontrolleres.");
-  const mapped=prepareTripletexDraftOrder(invoice,link.tripletex_customer_id,vat.values,osloDateKey(new Date()));
+  const mapped=prepareTripletexDraftOrder(invoice,vat.values,osloDateKey(new Date()));
   if(mapped.error)return fail(mapped.error);
+  const customerResult=await transferTripletexCustomer(s,customer,link,session,connection.environment,{forEhf:true});
+  if(customerResult.error)return fail(customerResult.error);
 
   const timestamp=new Date().toISOString();
   const claim=await s.from("invoice_drafts")
@@ -89,7 +91,7 @@ export async function POST(req){
 
   let order;
   try{
-   order=await tripletexCreateDraftOrder(mapped.order,session,connection.environment);
+   order=await tripletexCreateDraftOrder({...mapped.order,customer:{id:customerResult.id}},session,connection.environment);
   }catch(error){
    if(error instanceof TripletexApiError&&[400,401,403,404,422,429].includes(error.status)){
     const released=await s.from("invoice_drafts")
