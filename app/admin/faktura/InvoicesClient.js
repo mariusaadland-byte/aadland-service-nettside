@@ -276,6 +276,22 @@ export default function InvoicesClient({archiveMode=false,isOwner=false}){
   }catch(e){setScheduledCheck({invoiceId,ready:false,reason:e.message||"Forhåndskontrollen mislyktes."});}
   finally{setCheckingScheduled(false)}
  }
+ async function transferDraftToTripletex(){
+  if(busy||!form||form.tripletex_order_id||!isOwner)return;
+  if(!form.tripletex_order_started_at&&!window.confirm("Overføre kladden til Tripletex? Du fakturerer og sender EHF fra Tripletex etterpå."))return;
+  setBusy(true);setError("");setSaved("");
+  try{
+   const updatedAt=form.tripletex_order_started_at?form.updated_at:(await persist(form)).updatedAt;
+   const response=await fetch("/api/admin/invoices/tripletex/draft",{
+    method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({id:form.id,updatedAt})
+   });
+   const result=await response.json().catch(()=>({}));
+   if(!response.ok)throw Error(result.error||"Kunne ikke overføre fakturakladden.");
+   setSaved("Kladden er overført til Tripletex.");
+  }catch(e){setError(e.message);}
+  finally{await load();setBusy(false);}
+ }
  async function save(){setBusy(true);setError("");setSaved("");try{await persist(form);setSaved("Kladden er lagret.");await load();}catch(e){setError(e.message)}finally{setBusy(false)}}
  async function reloadAfterConflict(){
   if(busy||!window.confirm("Hente siste lagrede faktura? Endringer du ikke har lagret i dette vinduet blir erstattet av den nyeste kladden."))return;
@@ -464,7 +480,18 @@ export default function InvoicesClient({archiveMode=false,isOwner=false}){
   <option value="amount">Høyest restbeløp først</option>
   <option value="newest">Nyeste faktura først</option>
  </select></label></>}{!loadingInvoices&&<p className="muted" style={{fontSize:13}}>{visibleItems.length} {visibleItems.length===1?"faktura":"fakturaer"} i utvalget</p>}{loadingInvoices&&<p role="status">Oppdaterer fakturaene …</p>}{!loadingInvoices&&visibleItems.length===0&&<p>Ingen {archiveMode?"fakturaer":"kladder"} i dette utvalget.</p>}{visibleItems.map(x=>{const p=invoicePaymentState(x,today),status=invoiceSettlementInfo(x,today),follow=invoiceFollowUpState(x,today),scheduledState=scheduledInvoiceStatus(x,today,items.find(y=>y.id===x.split_group_id));return <button key={x.id} disabled={busy} aria-pressed={active===x.id} onClick={()=>{setActive(x.id);if(archiveMode){setInvoiceListOpen(false);setSelectedInvoiceAction(null);}window.history.replaceState(null,"",(archiveMode?"/admin/faktura/arkiv":"/admin/faktura")+"?id="+encodeURIComponent(x.id));setSaved("");}} className={archiveMode?workspaceStyles.invoiceChoice:undefined} style={{display:"block",marginBottom:10,width:"100%",textAlign:"left",padding:12,whiteSpace:"normal",border:active===x.id?"2px solid #b58b47":undefined}}><b>{x.invoice_number||x.title||"Faktura"}</b><br/>{x.customer?.name} · {money(p.total)}<br/><small>{x.installment_index>0?"Del "+x.installment_index+" · "+x.installment_percent+" %":"Samlet faktura"} · {x.split_group_id?"Sendingsdato: "+x.planned_send_on+" · ":""}Forfall: {x.due_date||"Ikke valgt"}</small>{!archiveMode&&x.split_group_id&&<><br/><small style={{fontWeight:700,color:["needs_review","processing"].includes(x.auto_send_state)?"#933f2c":"#4a432f"}}>{x.split_part===1?"Del 1 – sendes manuelt":({scheduled:"Del 2 – autosending planlagt",processing:"Del 2 – sending pågår",needs_review:"Del 2 – stoppet, må kontrolleres",sent:"Del 2 – sendt",cancelled:"Del 2 – autosending avbrutt",manual:"Del 2 – sendes manuelt"})[x.auto_send_state]||"Del 2 – kontroller status"}</small></>}{!archiveMode&&scheduledState&&["overdue","firstMissing","invalidDate"].includes(scheduledState.kind)&&<><br/><small style={{fontWeight:800,color:scheduledState.kind==="overdue"||scheduledState.kind==="invalidDate"?"#933f2c":"#4a432f"}}>{scheduledState.label}</small></>}{archiveMode&&<><br/><strong>{status.label}</strong><br/><small style={{fontWeight:700,color:follow.requiresAction?"#933f2c":"#4a432f"}}>Oppfølging: {follow.label}</small>{p.credited>0?" · Kreditert "+money(p.credited):""}{status.refunded>0?" · Refundert "+money(status.refunded):""}{p.outstanding>0?" · Gjenstår: "+money(p.outstanding):""}{p.outstanding>0&&<><br/><small style={{fontWeight:700,color:invoiceArchiveDueInfo(x,today).kind==="oldOverdue"?"#a52a21":"inherit"}}>{invoiceArchiveDueInfo(x,today).label}</small></>}<br/><small>{x.sent_at?"Sendt på e-post":"Utstedt for utskrift / ikke sendt på e-post"}</small>{Number(x.friendlyReminder?.sentCount)>0&&<><br/><small style={{fontWeight:700}}>Vennlig påminnelse sendt {x.friendlyReminder.sentCount} {x.friendlyReminder.sentCount===1?"gang":"ganger"} · Sist {new Date(x.friendlyReminder.lastSentAt).toLocaleDateString("nb-NO",{timeZone:"Europe/Oslo"})}</small></>}{Number(x.friendlyReminder?.unconfirmedCount)>0&&<><br/><small style={{color:"#933f2c",fontWeight:700}}>Påminnelsesending må kontrolleres ({x.friendlyReminder.unconfirmedCount})</small></>}</>}</button>})}</div>}</section>
- <section id="invoice-main-actions" className={"card"+(archiveMode?" "+workspaceStyles.archiveDetail:"")} style={{padding:18}}>{form?<>
+ <section id="invoice-main-actions" className={"card"+(archiveMode?" "+workspaceStyles.archiveDetail:"")} style={{padding:18}}>{form?.tripletex_order_started_at?<div>
+  <h2>{form.tripletex_order_id?"Kladd overført til Tripletex":"Kontroller overføringen i Tripletex"}</h2>
+  <p>{form.customer?.name} · {money(total(form.line_items))}</p>
+  {form.tripletex_order_id
+   ?<p>{form.tripletex_order_number?"Ordre "+form.tripletex_order_number:"Tripletex ordre-ID "+form.tripletex_order_id}. Åpne Faktura → Ordreoversikt i Tripletex, kontroller forfall og velg EHF når du fakturerer.</p>
+   :<>
+    <p>Se etter referanse Aadland {form.id} i ordreoversikten før du går videre.</p>
+    {isOwner&&<button type="button" disabled={busy} onClick={transferDraftToTripletex}>Sjekk overføringen</button>}
+   </>}
+  <a href="https://tripletex.no/" target="_blank" rel="noreferrer">Åpne Tripletex ↗</a>
+  {error&&<p role="alert">{error}</p>}
+ </div>:form?<>
  {archiveMode&&isOwner&&<div style={{display:"flex",alignItems:"center",gap:9,flexWrap:"wrap",marginBottom:12}}>
   <InvoiceCustomerCardButton key={"customer-card-"+form.id} invoiceKind="native"
    invoiceId={form.id} caption="Kundekort – kontroller eller opprett"/>
@@ -504,6 +531,11 @@ export default function InvoicesClient({archiveMode=false,isOwner=false}){
     ?"Kontant er valgt. Fakturaen markeres først som betalt når du bekrefter at pengene er mottatt."
     :"Kunden får vanlig faktura med kontonummer og forfallsdato."}</p>
  </section>}
+ {!archiveMode&&isOwner&&form.status==="draft"&&!form.split_group_id&&!form.automatic_send&&!form.auto_send_state&&!form.planned_send_on&&
+  <div>
+   <button type="button" disabled={busy} onClick={transferDraftToTripletex}>Overfør kladd til Tripletex</button>
+   <p>Fakturer og send som EHF fra Tripletex. Kontroller forfallsdatoen der før utsending.</p>
+  </div>}
  {form.customer?.contactId&&<button type="button" disabled={busy} onClick={openCustomerCard}>Åpne / rediger kundekort</button>}
  <p><strong>{form.customer?.name}</strong> · {money(total(form.line_items))}<br/>Til: {form.customer?.email||"Fyll inn e-postadressen nedenfor"}</p>{form.status==="draft"?<p>Kontroller navn, adresse, leveringsdato og forfall. Ved sending tildeles fakturanummer, og fakturaen låses for endringer.</p>:<p>Utstedt {form.issued_date}. Fakturaen er låst for endringer.</p>}{archiveMode&&!form.sent_at&&<><button type="button" disabled={busy||Boolean(form.sent_at)||(form.automatic_send&&["scheduled","processing","needs_review"].includes(form.auto_send_state))} onClick={sendInvoice} style={{display:"block",width:"100%",minHeight:50,margin:"12px 0",padding:"14px 18px",background:"#d5a75a",color:"#171511",border:"1px solid #b88c43",borderRadius:10,fontSize:16,fontWeight:800,whiteSpace:"normal"}}>{busy?"Behandler …":form.sent_at?"Sendt på e-post":form.status==="draft"?"Fakturer og send på e-post" :form.delivery_error?"Prøv e-postsending igjen":"Send faktura på e-post"}</button><button type="button" disabled={busy||(form?.status==="draft"&&form.automatic_send&&["scheduled","processing","needs_review"].includes(form.auto_send_state))} onClick={printInvoice} style={{display:"block",width:"100%",minHeight:50,margin:"12px 0",padding:"14px 18px",background:"#fff",color:"#171511",border:"2px solid #b88c43",borderRadius:10,fontSize:16,fontWeight:800,whiteSpace:"normal"}}>{busy?"Behandler …":form.status==="draft"?"Fakturer og skriv ut":"Skriv ut faktura"}</button></>}{!archiveMode&&isOwner&&form.status==="draft"&&!form.split_group_id&&!form.automatic_send&&!form.auto_send_state&&<button type="button" disabled={busy} onClick={deleteTestDraft} style={{margin:"10px 0",padding:"10px 14px",border:"1px solid #a85b4f",borderRadius:8,background:"#fff",color:"#7d3025"}}>{busy?"Behandler …":"Slett ubrukt testkladd"}</button>}{archiveMode&&paymentInfo?.outstanding>0&&<p><a href="#invoice-friendly-reminder">Gå til vennlig betalingspåminnelse (uten purring eller ny forfallsdato)</a></p>}{form.sent_at&&<p role="status">Sendt til {form.customer?.email}.</p>}{form.delivery_error&&!form.sent_at&&<p role="alert">{form.delivery_error}</p>}{saved&&<p role="status">{saved}</p>}</section>}{archiveMode&&form.auto_send_state==="needs_review"&&
  <p role="alert" style={{padding:12,border:"1px solid #cc9980"}}>
@@ -655,7 +687,7 @@ export default function InvoicesClient({archiveMode=false,isOwner=false}){
     allowPriceAdjustment={hasAdjustableVippsPriceLine(form.line_items)}/>
   </details>}
  </>:<p>Velg en {archiveMode?"faktura":"kladd"} i listen.</p>}</section></div>
- {(!archiveMode||selectedInvoiceAction==="invoice-details")&&<section id="invoice-draft-preview" className="invoicePreviewSection" style={{marginTop:20,border:"1px solid #d8c9ae",borderRadius:14,padding:"16px 18px",background:"#fff",maxWidth:850}}>
+ {!form?.tripletex_order_started_at&&(!archiveMode||selectedInvoiceAction==="invoice-details")&&<section id="invoice-draft-preview" className="invoicePreviewSection" style={{marginTop:20,border:"1px solid #d8c9ae",borderRadius:14,padding:"16px 18px",background:"#fff",maxWidth:850}}>
  <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:12,flexWrap:"wrap"}}>
  <div><h2 style={{margin:"0 0 4px",fontSize:20}}>Fakturaforhåndsvisning</h2><p style={{margin:0,fontSize:13,color:"#655e54"}}>{form?"Se fakturakladden i full størrelse.":"Se et eksempel på fakturadesignet."}</p></div>
  <button type="button" aria-expanded={previewOpen} onClick={()=>setPreviewOpen(x=>!x)}>{previewOpen?"Lukk faktura":"Vis faktura ›"}</button>
