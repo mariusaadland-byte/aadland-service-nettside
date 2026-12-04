@@ -65,6 +65,8 @@ export default function InvoicesClient({archiveMode=false,isOwner=false}){
  const [invoiceListOpen,setInvoiceListOpen]=useState(()=>
   typeof window==="undefined"||!new URLSearchParams(window.location.search).has("id"));
  const paymentRequest=useRef(null);
+ const tripletexStatusCheck=useRef(false);
+ const [tripletexStatusError,setTripletexStatusError]=useState("");
  // The combined owner archive is the primary list. Keep the legacy native
  // invoice actions available on demand, not as a second expanded list.
  useEffect(()=>{
@@ -73,13 +75,38 @@ export default function InvoicesClient({archiveMode=false,isOwner=false}){
  },[archiveMode,isOwner]);
  const today=osloDateKey(new Date());
  const summary=invoiceArchiveOverview(items,today);
- const rawVisibleItems=invoiceArchiveVisible(items,today,{archiveMode,filter,query:search,sort:sortMode});
+ const tripletexInvoiced=items.filter(item=>item.tripletex_invoice_number);
+ const rawVisibleItems=invoiceArchiveVisible(items,today,{archiveMode,filter,query:search,sort:sortMode})
+  .filter(item=>!item.tripletex_invoice_number);
  const visibleItems=archiveMode?rawVisibleItems:prioritizeInvoiceDrafts(rawVisibleItems,today,items);
  const scheduledSummary=scheduledInvoiceDraftOverview(items,today);
 
  async function load(){setLoadingInvoices(true);try{const [a,b]=await Promise.all([fetch("/api/admin/invoices",{cache:"no-store"}),fetch("/api/admin/quotes",{cache:"no-store"})]);const x=await a.json(),y=await b.json();if(!a.ok)throw Error(x.error);setItems(x.invoices||[]);setQuotes((y.quotes||[]).filter(q=>q.status==="accepted"));}catch(e){setError(e.message||"Kunne ikke laste fakturaer.");}finally{setLoadingInvoices(false);}}
  useEffect(()=>{const id=new URLSearchParams(window.location.search).get("id");if(id)setActive(id);load()},[]);
  async function create(quoteId){setBusy(true);setError("");try{const res=await fetch("/api/admin/invoices",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(quoteId?{quoteId}:{})});const data=await res.json();if(!res.ok)throw Error(data.error);await load();setActive(data.id);window.history.replaceState(null,"","/admin/faktura?id="+encodeURIComponent(data.id));setSaved(data.count>1?data.count+" fakturakladder er klare.":"");}catch(e){setError(e.message)}finally{setBusy(false)}}
+ const pendingTripletex=items.some(item=>item.tripletex_order_id&&!item.tripletex_invoice_number);
+ useEffect(()=>{
+  if(!isOwner||!pendingTripletex)return;
+  async function sync(){
+   if(tripletexStatusCheck.current||document.visibilityState!=="visible")return;
+   tripletexStatusCheck.current=true;
+   try{
+    const response=await fetch("/api/admin/invoices/tripletex/status",{method:"POST"});
+    const result=await response.json();
+    if(!response.ok)throw Error(result.error);
+    setTripletexStatusError("");
+    const confirmed=new Map(result.invoices.map(invoice=>[invoice.id,invoice]));
+    setItems(current=>current.some(item=>!item.tripletex_invoice_number&&confirmed.has(item.id))?
+     current.map(item=>!item.tripletex_invoice_number&&confirmed.has(item.id)?{...item,...confirmed.get(item.id)}:item):current);
+   }catch(e){
+    setTripletexStatusError(e.message||"Fakturastatus fra Tripletex kunne ikke oppdateres.");
+   }finally{tripletexStatusCheck.current=false;}
+  }
+  sync();
+  const timer=window.setInterval(sync,60000);
+  window.addEventListener("focus",sync);
+  return ()=>{window.clearInterval(timer);window.removeEventListener("focus",sync);};
+ },[isOwner,pendingTripletex]);
  const draft=items.find(x=>x.id===active);
  const [form,setForm]=useState(null);
  useEffect(()=>{setSelectedInvoiceAction(null)},[archiveMode,active]);
@@ -126,13 +153,18 @@ export default function InvoicesClient({archiveMode=false,isOwner=false}){
  },[form?.id,previewOpen]);
  const [printHref,setPrintHref]=useState("");
  useEffect(()=>{
+  if(draft?.tripletex_invoice_number){
+   if(!archiveMode)window.location.replace("/admin/faktura/arkiv?id="+encodeURIComponent(draft.id));
+   return;
+  }
   if(draft&&((archiveMode&&draft.status==="draft")||(!archiveMode&&draft.status!=="draft")))window.location.replace((draft.status==="draft"?"/admin/faktura":"/admin/faktura/arkiv")+"?id="+encodeURIComponent(draft.id));
- },[archiveMode,draft?.id,draft?.status]);
+ },[archiveMode,draft?.id,draft?.status,draft?.tripletex_invoice_number]);
  useEffect(()=>{
   paymentRequest.current=null;setPaymentAmount("");setPaymentDate(today);setPaymentNote("");
  },[form?.id,form?.paid_ore,form?.credited_ore]);
  useEffect(()=>{
   if(!archiveMode||!form?.id)return;
+  if(form.tripletex_order_started_at)return;
   let ignore=false;setPayments([]);setCanSendManualReceipts(false);
   fetch("/api/admin/invoices/payments?invoiceId="+encodeURIComponent(form.id)).then(async r=>{const data=await r.json();if(!r.ok)throw Error(data.error);if(!ignore){setPayments(data.payments||[]);setCanSendManualReceipts(data.canSendManualReceipts===true)}}).catch(e=>{if(!ignore)setError(e.message)});
   return ()=>{ignore=true};
@@ -218,9 +250,10 @@ export default function InvoicesClient({archiveMode=false,isOwner=false}){
  }
 
  async function downloadPdf(){setBusy(true);setError("");setSaved("");try{const id=form?form.id:"example";if(form?.status==="draft"&&!form.split_group_id){await persist(form);setSaved("Kladden er lagret.");}const response=await fetch("/api/admin/invoices/pdf?id="+encodeURIComponent(id));if(!response.ok){const data=await response.json().catch(()=>({}));throw Error(data.error||"Kunne ikke lage PDF.");}const blob=await response.blob();const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download="Aadland-Service-"+(id==="example"?"TESTFAKTURA":id)+".pdf";a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);}catch(e){setError(e.message)}finally{setBusy(false)}}
- useEffect(()=>{setForm(draft?{...draft,customer:{...draft.customer},line_items:draft.line_items.map(x=>({...x}))}:null)},[active,items]);
+ useEffect(()=>{setForm(draft?{...draft,customer:{...draft.customer},line_items:draft.line_items.map(x=>({...x}))}:null)},[draft]);
  useEffect(()=>{
   if(!archiveMode||!form?.id)return;
+  if(form.tripletex_order_started_at)return;
   const frame=window.requestAnimationFrame(()=>document.getElementById("invoice-main-actions")
    ?.scrollIntoView({behavior:"smooth",block:"start"}));
   return()=>window.cancelAnimationFrame(frame);
@@ -408,6 +441,16 @@ export default function InvoicesClient({archiveMode=false,isOwner=false}){
  function exportCsv(){if(!form)return;const esc=v=>'"'+String(v??"").replaceAll('"','""')+'"';const rows=[["Beskrivelse","Antall","Enhet","Enhetspris eks MVA (kr)","MVA %"],...form.line_items.map(l=>[l.description,l.quantity,l.unit,(Number(l.unitPriceOre)/100).toFixed(2),l.vatRate])];const csv="\uFEFF"+rows.map(row=>row.map(esc).join(";")).join("\r\n");const url=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8"}));const a=document.createElement("a");a.href=url;a.download="fakturakladd-"+form.id+".csv";a.click();URL.revokeObjectURL(url);}
  return <main className="admin" style={{display:"block",width:"100%",minWidth:0,maxWidth:archiveMode?1360:1100,margin:"0 auto",padding:"clamp(14px,2vw,24px)"}}><Link href="/admin">← Admin</Link><h1>{archiveMode?"Fakturaarkiv":"Fakturakladder"}</h1><nav aria-label="Fakturaoversikt" style={{display:"flex",gap:12,flexWrap:"wrap",marginBottom:18}}><Link href="/admin/faktura" aria-current={!archiveMode?"page":undefined}>Kladder</Link><Link href="/admin/faktura/arkiv" aria-current={archiveMode?"page":undefined}>Fakturaarkiv – betalinger</Link>{!archiveMode&&isOwner&&<Link href="/admin/faktura/test">Prøvekjør fakturadeling</Link>}{isOwner&&<Link href="/admin/faktura/eksterne" className={workspaceStyles.externalInvoiceNavLink}>Eksterne fakturaer</Link>}{archiveMode&&isOwner&&<Link href="/admin/vipps-kostnadskalkulator">Vipps-kostnad og utbetaling</Link>}{archiveMode&&<Link href="/admin/faktura/rapport">Rapport og CSV – avsluttede fakturaer</Link>}{archiveMode&&<Link href="/admin/faktura/mva">MVA-avstemming per termin</Link>}{archiveMode&&isOwner&&<Link href="/admin/faktura/mva/tripletex">Overfør fakturaer til Tripletex</Link>}</nav><p>{archiveMode?"Her finner du alle utstedte fakturaer. Registrer innbetalinger og se hva som gjenstår. Oversikten bygger på betalingene du registrerer her.":"Opprett og kontroller fakturakladder. Utstedte fakturaer flyttes automatisk til fakturaarkivet."}</p>
  {error&&<p role="alert" style={{color:"crimson"}}>{error} {error.includes("en annen fane")&&<button type="button" disabled={busy} onClick={reloadAfterConflict}>Hent siste fakturakladd</button>}</p>}{archiveMode&&saved&&<p role="status" className={workspaceStyles.savedNotice}>{saved}</p>}{archiveMode&&isOwner&&<CombinedInvoiceOverview nativeInvoices={items}/>}{printHref&&<p><a href={printHref} target="_blank" rel="noreferrer">Åpne faktura for utskrift →</a></p>}
+ {tripletexStatusError&&<p role="status">{tripletexStatusError}</p>}
+ {archiveMode&&tripletexInvoiced.length>0&&<section className="card" style={{padding:18,marginBottom:20}}>
+  <h2>Fakturert i Tripletex</h2>
+  <ul>{tripletexInvoiced.map(item=><li key={item.id}>
+   <Link href={"/admin/faktura/arkiv?id="+encodeURIComponent(item.id)}
+    onClick={event=>{event.preventDefault();setActive(item.id);window.history.replaceState(null,"","/admin/faktura/arkiv?id="+encodeURIComponent(item.id));}}>
+    Faktura {item.tripletex_invoice_number} · {item.customer?.name} · {item.tripletex_invoice_date}
+   </Link>
+  </li>)}</ul>
+ </section>}
  {!archiveMode&&items.some(x=>x.auto_send_state==="needs_review"||x.auto_send_state==="processing")&&
  <p role="alert" style={{padding:12,border:"1px solid #cc9980",borderRadius:8}}>
   <strong>Planlagte fakturaer trenger oppfølging:</strong> {items.filter(x=>x.auto_send_state==="needs_review").length} stoppet for kontroll,
@@ -481,9 +524,11 @@ export default function InvoicesClient({archiveMode=false,isOwner=false}){
   <option value="newest">Nyeste faktura først</option>
  </select></label></>}{!loadingInvoices&&<p className="muted" style={{fontSize:13}}>{visibleItems.length} {visibleItems.length===1?"faktura":"fakturaer"} i utvalget</p>}{loadingInvoices&&<p role="status">Oppdaterer fakturaene …</p>}{!loadingInvoices&&visibleItems.length===0&&<p>Ingen {archiveMode?"fakturaer":"kladder"} i dette utvalget.</p>}{visibleItems.map(x=>{const p=invoicePaymentState(x,today),status=invoiceSettlementInfo(x,today),follow=invoiceFollowUpState(x,today),scheduledState=scheduledInvoiceStatus(x,today,items.find(y=>y.id===x.split_group_id));return <button key={x.id} disabled={busy} aria-pressed={active===x.id} onClick={()=>{setActive(x.id);if(archiveMode){setInvoiceListOpen(false);setSelectedInvoiceAction(null);}window.history.replaceState(null,"",(archiveMode?"/admin/faktura/arkiv":"/admin/faktura")+"?id="+encodeURIComponent(x.id));setSaved("");}} className={archiveMode?workspaceStyles.invoiceChoice:undefined} style={{display:"block",marginBottom:10,width:"100%",textAlign:"left",padding:12,whiteSpace:"normal",border:active===x.id?"2px solid #b58b47":undefined}}><b>{x.invoice_number||x.title||"Faktura"}</b><br/>{x.customer?.name} · {money(p.total)}<br/><small>{x.installment_index>0?"Del "+x.installment_index+" · "+x.installment_percent+" %":"Samlet faktura"} · {x.split_group_id?"Sendingsdato: "+x.planned_send_on+" · ":""}Forfall: {x.due_date||"Ikke valgt"}</small>{!archiveMode&&x.split_group_id&&<><br/><small style={{fontWeight:700,color:["needs_review","processing"].includes(x.auto_send_state)?"#933f2c":"#4a432f"}}>{x.split_part===1?"Del 1 – sendes manuelt":({scheduled:"Del 2 – autosending planlagt",processing:"Del 2 – sending pågår",needs_review:"Del 2 – stoppet, må kontrolleres",sent:"Del 2 – sendt",cancelled:"Del 2 – autosending avbrutt",manual:"Del 2 – sendes manuelt"})[x.auto_send_state]||"Del 2 – kontroller status"}</small></>}{!archiveMode&&scheduledState&&["overdue","firstMissing","invalidDate"].includes(scheduledState.kind)&&<><br/><small style={{fontWeight:800,color:scheduledState.kind==="overdue"||scheduledState.kind==="invalidDate"?"#933f2c":"#4a432f"}}>{scheduledState.label}</small></>}{archiveMode&&<><br/><strong>{status.label}</strong><br/><small style={{fontWeight:700,color:follow.requiresAction?"#933f2c":"#4a432f"}}>Oppfølging: {follow.label}</small>{p.credited>0?" · Kreditert "+money(p.credited):""}{status.refunded>0?" · Refundert "+money(status.refunded):""}{p.outstanding>0?" · Gjenstår: "+money(p.outstanding):""}{p.outstanding>0&&<><br/><small style={{fontWeight:700,color:invoiceArchiveDueInfo(x,today).kind==="oldOverdue"?"#a52a21":"inherit"}}>{invoiceArchiveDueInfo(x,today).label}</small></>}<br/><small>{x.sent_at?"Sendt på e-post":"Utstedt for utskrift / ikke sendt på e-post"}</small>{Number(x.friendlyReminder?.sentCount)>0&&<><br/><small style={{fontWeight:700}}>Vennlig påminnelse sendt {x.friendlyReminder.sentCount} {x.friendlyReminder.sentCount===1?"gang":"ganger"} · Sist {new Date(x.friendlyReminder.lastSentAt).toLocaleDateString("nb-NO",{timeZone:"Europe/Oslo"})}</small></>}{Number(x.friendlyReminder?.unconfirmedCount)>0&&<><br/><small style={{color:"#933f2c",fontWeight:700}}>Påminnelsesending må kontrolleres ({x.friendlyReminder.unconfirmedCount})</small></>}</>}</button>})}</div>}</section>
  <section id="invoice-main-actions" className={"card"+(archiveMode?" "+workspaceStyles.archiveDetail:"")} style={{padding:18}}>{form?.tripletex_order_started_at?<div>
-  <h2>{form.tripletex_order_id?"Kladd overført til Tripletex":"Kontroller overføringen i Tripletex"}</h2>
-  <p>{form.customer?.name} · {money(total(form.line_items))}</p>
-  {form.tripletex_order_id
+  <h2>{form.tripletex_invoice_number?"Fakturert i Tripletex":form.tripletex_order_id?"Kladd overført til Tripletex":"Kontroller overføringen i Tripletex"}</h2>
+  <p>{form.customer?.name}{!form.tripletex_invoice_number&&" · "+money(total(form.line_items))}</p>
+  {form.tripletex_invoice_number
+   ?<p>Faktura {form.tripletex_invoice_number} · Fakturadato {form.tripletex_invoice_date}</p>
+   :form.tripletex_order_id
    ?<p>{form.tripletex_order_number?"Ordre "+form.tripletex_order_number:"Tripletex ordre-ID "+form.tripletex_order_id}. Åpne Faktura → Ordreoversikt i Tripletex, kontroller forfall og velg EHF når du fakturerer.</p>
    :<>
     <p>Se etter referanse Aadland {form.id} i ordreoversikten før du går videre.</p>
